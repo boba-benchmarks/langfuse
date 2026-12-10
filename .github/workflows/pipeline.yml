@@ -1539,7 +1539,7 @@ jobs:
           LANGFUSE_LLM_CONNECTION_GOOGLEAISTUDIO_KEY: ${{ secrets.LANGFUSE_LLM_CONNECTION_GOOGLEAISTUDIO_KEY }}
 
   e2e-tests:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'coldtea-boba-outside' || 'coldtea-boba' }}
     needs:
       - pre-job
     # pre-job only runs on push events; everywhere else it resolves as skipped
@@ -1615,7 +1615,9 @@ jobs:
       - name: Install golang-migrate for Clickhouse migrations in background
         env:
           MIGRATE_CACHE_HIT: ${{ steps.migrate-cache.outputs.cache-hit }}
+        # Boba keeps /tmp between runs, so clear the last run's markers first.
         run: |
+          rm -f /tmp/migrate-installed
           (
             set -e
             bash scripts/ci/install-golang-migrate.sh
@@ -1623,9 +1625,11 @@ jobs:
           ) > /tmp/migrate-install.log 2>&1 &
       - name: Start dev containers in background
         run: |
+          rm -f /tmp/compose-up.exit
           (set +e; docker compose -f docker-compose.dev.yml up -d --wait --wait-timeout 180 > /tmp/compose-up.log 2>&1; echo $? > /tmp/compose-up.exit) &
       - name: Install playwright in background
         run: |
+          rm -f /tmp/playwright-install.exit
           (set +e; bash scripts/ci/install-playwright.sh > /tmp/playwright-install.log 2>&1; echo $? > /tmp/playwright-install.exit) &
       - name: Build
         run: pnpm run build --filter=!ai-gateway --filter=!worker --filter=!@langfuse/native
@@ -1665,7 +1669,11 @@ jobs:
           cat /tmp/playwright-install.log
           exit "$(cat /tmp/playwright-install.exit)"
       - name: Run e2e tests
-        run: pnpm --filter=web run test:e2e
+        uses: coldteadotai/boba@v1
+        with:
+          working-directory: web
+          # web's test:e2e script, without its --reporter flag.
+          command: pnpm exec dotenv -e ../.env.test -e ../.env -- playwright test
       # Playwright writes a screenshot, an error context and a trace for every
       # failure, and the reporter prints the command to open them — but they
       # die with the runner, so a flake here is reported with no way to see
