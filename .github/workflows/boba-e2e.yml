@@ -1,0 +1,143 @@
+# Benchmark copy of the e2e-tests job in pipeline.yml at 90eac81f3, run on Boba.
+# Started by hand only.
+name: CI/CD e2e-tests (Boba benchmark)
+
+on:
+  workflow_dispatch:
+    inputs:
+      turbo:
+        description: Run on Boba's Turbo tier
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: 26
+  GOLANG_MIGRATE_VERSION: v4.19.1
+  CARGO_PROFILE_RELEASE_LTO: thin
+  CI_CACHE_ALLOWED: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+
+jobs:
+  e2e-tests:
+    runs-on: coldtea-boba
+    env:
+      NODE_ENV: test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/setup@703c52620218391530e48b9e8870d5c0082e1b9b # v2.1.0
+        with:
+          install: false
+          cache: false
+      - name: Use Node.js ${{ env.NODE_VERSION }} without cache
+        if: env.CI_CACHE_ALLOWED != 'true'
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+      - name: Use Node.js ${{ env.NODE_VERSION }} with pnpm cache
+        if: env.CI_CACHE_ALLOWED == 'true'
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "pnpm"
+          cache-dependency-path: "pnpm-lock.yaml"
+      - name: Setup Turbo remote cache
+        if: env.CI_CACHE_ALLOWED == 'true'
+        continue-on-error: true
+        uses: rharkor/caching-for-turbo@2238fae6eb9a9936f92356f54cb3660200d105e7 # v2.5.1
+        with:
+          provider: github
+          cache-prefix: ${{ runner.os }}-${{ runner.arch }}-node${{ env.NODE_VERSION }}-turbo-ci-
+          use-relative-cache-path: true
+          server-port: "0"
+      # Theirs is restore-only, saved from main by warm-caches.yml, which the
+      # fork does not have. Restore and save here so later runs start warm,
+      # as theirs do.
+      - name: Restore Next.js build cache
+        if: env.CI_CACHE_ALLOWED == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: web/.next/cache
+          key: ${{ runner.os }}-nextjs-e2e-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-nextjs-e2e-${{ hashFiles('pnpm-lock.yaml') }}-
+            ${{ runner.os }}-nextjs-e2e-
+      - name: install dependencies
+        run: |
+          pnpm install
+      - name: Load default env
+        run: |
+          cp .env.dev.example .env
+          cp .env.dev.example web/.env
+      - name: Restore golang-migrate cache
+        id: migrate-cache
+        if: env.CI_CACHE_ALLOWED == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/golang-migrate/${{ env.GOLANG_MIGRATE_VERSION }}
+          key: golang-migrate-${{ env.GOLANG_MIGRATE_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+      - name: Install golang-migrate for Clickhouse migrations in background
+        env:
+          MIGRATE_CACHE_HIT: ${{ steps.migrate-cache.outputs.cache-hit }}
+        # Boba keeps /tmp between runs, so clear the last run's markers first.
+        run: |
+          rm -f /tmp/migrate-installed
+          (
+            set -e
+            bash scripts/ci/install-golang-migrate.sh
+            touch /tmp/migrate-installed
+          ) > /tmp/migrate-install.log 2>&1 &
+      - name: Start dev containers in background
+        run: |
+          rm -f /tmp/compose-up.exit
+          (set +e; docker compose -f docker-compose.dev.yml up -d --wait --wait-timeout 180 > /tmp/compose-up.log 2>&1; echo $? > /tmp/compose-up.exit) &
+      - name: Install playwright in background
+        run: |
+          rm -f /tmp/playwright-install.exit
+          (set +e; bash scripts/ci/install-playwright.sh > /tmp/playwright-install.log 2>&1; echo $? > /tmp/playwright-install.exit) &
+      - name: Build
+        run: pnpm run build --filter=!ai-gateway --filter=!worker --filter=!@langfuse/native
+        env:
+          NODE_OPTIONS: --max_old_space_size=8192
+          NEXT_IGNORE_BUILD_ERRORS: "true"
+      - name: Scan client bundle for minifier-dropped bindings
+        run: node scripts/scan-client-bundle.mjs web/.next/static
+      - name: Wait for dev containers
+        run: |
+          timeout 300 bash -c 'until [ -f /tmp/compose-up.exit ]; do sleep 1; done' \
+            || { echo "Timed out waiting for background docker compose up"; cat /tmp/compose-up.log; exit 1; }
+          cat /tmp/compose-up.log
+          docker compose ps
+          exit "$(cat /tmp/compose-up.exit)"
+      - name: Seed DB
+        run: |
+          timeout 120 bash -c 'until [ -f /tmp/migrate-installed ]; do sleep 1; done' \
+            || { cat /tmp/migrate-install.log; exit 1; }
+          pnpm run db:migrate
+          pnpm --filter=shared run ch:up
+          pnpm --filter=shared run db:seed
+      - name: Wait for playwright install
+        run: |
+          timeout 600 bash -c 'until [ -f /tmp/playwright-install.exit ]; do sleep 1; done' \
+            || { echo "Timed out waiting for playwright install"; cat /tmp/playwright-install.log; exit 1; }
+          cat /tmp/playwright-install.log
+          exit "$(cat /tmp/playwright-install.exit)"
+      - name: Run e2e tests
+        uses: coldteadotai/boba@v1
+        with:
+          working-directory: web
+          # web's test:e2e script, without its --reporter flag.
+          command: pnpm exec dotenv -e ../.env.test -e ../.env -- playwright test
+          turbo: ${{ inputs.turbo }}
+      - name: Upload Playwright failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: playwright-results-${{ github.run_id }}-${{ github.run_attempt }}
+          path: web/test-results/
+          retention-days: 7
+          if-no-files-found: ignore
