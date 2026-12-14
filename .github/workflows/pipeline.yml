@@ -40,7 +40,7 @@ env:
 
 jobs:
   tests-storybook:
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: coldtea-boba
     timeout-minutes: 10
     env:
       VITEST_MAX_WORKERS: "4"
@@ -85,4 +85,10 @@ jobs:
       - name: Install playwright
         run: bash scripts/ci/install-playwright.sh
       - name: run Storybook tests
-        run: pnpm --filter web run test-storybook
+        uses: coldteadotai/boba@v1
+        env:
+          VITEST_CHROMIUM_GC_DISK_THRESHOLD_GB: "100000"
+        with:
+          framework: vitest
+          config: web/vitest.storybook.config.mts
+          args: --project storybook
